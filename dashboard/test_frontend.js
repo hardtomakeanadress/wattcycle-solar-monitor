@@ -125,7 +125,7 @@ async function runFrontendTests() {
   await refresh();
 
   // Sensor freshness is independent of solar data and the browser's wall clock.
-  fixture.sensor = {enabled:true, name:'Cabana climate', reading:null, error:null,
+  fixture.sensor = {enabled:true, name:'Battery Box Temperature Sensor', reading:null, error:null,
     age_seconds:null, stale:true, stale_after_seconds:1800, poll_interval_seconds:600};
   await refresh();
   assert($('sensor-temperature').textContent === '—', 'Missing sensor shown as zero');
@@ -148,6 +148,13 @@ async function runFrontendTests() {
   await refresh();
   assert($('sensor-temperature').textContent === '-5.0', 'Negative temperature corrupted');
   assert($('climate-status').textContent === 'Live', 'Sensor did not recover');
+  fixture.parter = {...fixture.sensor, name:'Temperatura Parter', reading:{temperature_C:9.91,humidity_percent:65,battery_V:2.99}};
+  await refresh();
+  assert($('parter-climate-name').textContent === 'Temperatura Parter' && $('parter-sensor-temperature').textContent === '9.9' &&
+    $('parter-sensor-humidity').textContent === 65 && $('sensor-temperature').textContent === '-5.0', 'Location readings mixed');
+  fixture.parter.error = 'Read failed'; await refresh();
+  assert($('parter-climate-status').textContent === 'Last known' && $('climate-status').textContent === 'Live', 'Location errors mixed');
+  delete fixture.parter;
   failedFetch = true; await refresh();
   assert($('climate-status').textContent === 'Offline', 'Network failure leaves sensor live');
   failedFetch = false; delete fixture.sensor; await refresh();
@@ -211,6 +218,10 @@ async function runFrontendTests() {
   const climateMetric = {key:'sensor_temperature_C',label:'Climate temperature',unit:'°C',source:'sensor',poll_interval_seconds:600};
   const climateData = {...historyFixture,start:0,end:3000,bucket_seconds:60,sensor_bucket_seconds:600,
     rows:[{ts:120,charge_W:20}],sensor_rows:[{ts:100,sensor_temperature_C:-5},{ts:700,sensor_temperature_C:0},{ts:2900,sensor_temperature_C:4}]};
+  const groundMetric = {key:'parter_temperature_C',source:'parter',label:'Temperatura Parter · Temperature',unit:'°C',poll_interval_seconds:600};
+  const groundHistory = {...climateData,parter_rows:[{ts:100,parter_temperature_C:9.9}]};
+  assert(chart(groundMetric,groundHistory).includes('9.9') && metricRows(climateMetric,groundHistory) === climateData.sensor_rows,
+    'Chart used another thermometer’s history');
   const climateSVG = chart(climateMetric, climateData);
   assert((climateSVG.match(/M[0-9]/g)||[]).length === 2, 'Climate connects across a missed interval or breaks normal ten-minute readings');
   assert(climateSVG.includes('L') && climateSVG.includes('-5'), 'Climate series does not use sensor timestamps and values');

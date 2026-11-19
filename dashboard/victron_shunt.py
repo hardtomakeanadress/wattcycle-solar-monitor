@@ -91,6 +91,7 @@ class VictronShunt:
         self.error = None
         self.received = None
         self.last_frame = None
+        self.restart_scan = threading.Event()
         self.on_reading = on_reading
 
     def snapshot(self):
@@ -126,6 +127,11 @@ class VictronShunt:
             device = '/org/bluez/hci0/dev_' + self.address.replace(':', '_')
             while not stop.is_set():
                 try:
+                    if self.restart_scan.is_set():
+                        self.restart_scan.clear()
+                        self.stop_scanner(scanner)
+                        scanner = None
+                        self.last_frame = None
                     if scanner is None or scanner.poll() is not None:
                         scanner = subprocess.Popen(['bluetoothctl', '--timeout', '3600', 'scan', 'le'],
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -144,14 +150,19 @@ class VictronShunt:
             with self.lock:
                 self.error = 'Shunt configuration unavailable. Check its private key file on the Pi.'
         finally:
-            if scanner is not None:
-                if scanner.poll() is None:
-                    scanner.terminate()
-                try:
-                    scanner.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    scanner.kill()
-                    scanner.wait()
+            self.stop_scanner(scanner)
+
+    @staticmethod
+    def stop_scanner(scanner):
+        if scanner is None:
+            return
+        if scanner.poll() is None:
+            scanner.terminate()
+        try:
+            scanner.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            scanner.kill()
+            scanner.wait()
 
     def start(self, stop):
         if self.address:

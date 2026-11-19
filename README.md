@@ -212,7 +212,9 @@ Configuration uses environment variables, inherited by the reader subprocess.
 | `DASHBOARD_PORT` | `8080` | HTTP port |
 | `BLUETOOTH_SENSOR_ADDRESS` | empty (disabled) | Optional LYWSD03MMC Bluetooth address |
 | `HEATING_INSTALLATION_READY` | unset / disabled | Installation lock; set to `1` only after commissioning review. Does not arm heating by itself |
-| `BLUETOOTH_SENSOR_NAME` | `Cabana climate` | Climate panel title |
+| `BLUETOOTH_SENSOR_NAME` | `Battery Box Temperature Sensor` | Primary thermometer title |
+| `BLUETOOTH_PARTER_ADDRESS` | empty (disabled) | Address of the Temperatura Parter thermometer |
+| `THERMOMETER_RECOVERY_ADAPTER` | empty (disabled) | Controller address for guarded Bluetooth power cycling |
 
 Solar collection occurs every **300 seconds (five minutes)**. Each cycle drains all
 pending solar and climate readings into one SQLite transaction, even when the
@@ -258,6 +260,10 @@ and unblocked, with `gatttool` and `stdbuf` already available on the host.
 A separate thread connects briefly every **10 minutes while heating is disarmed**
 or **5 minutes while armed**, discovers the measurement
 and notification handles by UUID, and disconnects after the first valid reading.
+The optional Parter thermometer reads every ten minutes. The readers share one
+adapter and record separate temperature and humidity histories. A missed read
+retries after 15 seconds, then once per minute. See the
+[dashboard configuration](dashboard/README.md) for shared-adapter recovery.
 Sensor timeouts cannot block the solar collector. The last successful reading
 remains visible with a warning on failure; after **30 minutes** it is stale.
 Heating uses a stricter **390-second** age limit and trips OFF on sensor errors;

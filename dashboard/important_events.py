@@ -124,6 +124,10 @@ def problems(status, system):
         result['battery_alarm'] = 'Battery alarm: ' + (', '.join(sr.get('alarms') or []) or str(sr['alarm_bits']))
     if shunt.get('enabled') and shunt.get('stale'):
         result['shunt_missing'] = 'SmartShunt data is stale'
+    for source in ('sensor', 'parter'):
+        sensor = status.get(source) or {}
+        if sensor.get('enabled') and sensor.get('consecutive_failures', 0) >= 2:
+            result[source + '_read_failed'] = sensor['name'] + ' missed repeated Bluetooth readings'
     history = status.get('history') or {}
     if history.get('error'):
         result['history_storage'] = 'Solar/climate history cannot be saved'

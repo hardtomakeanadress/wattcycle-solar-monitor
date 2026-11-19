@@ -75,6 +75,28 @@ class SensorHistoryTest(unittest.TestCase):
         self.assertEqual(data['sensor_bucket_seconds'], 60)
         self.assertEqual(data['available_end'], 2200)
 
+    def test_second_sensor_uses_its_own_history_and_restores_independently(self):
+        parter = ble.XiaomiSensor('11:22:33:44:55:66', 'Temperatura Parter')
+        ground_floor = dict(self.reading, temperature_C=9.91, humidity_percent=65)
+        with patch.object(server, 'PARTER', parter):
+            server.initialize()
+            for sensor, reading in ((self.sensor, self.reading), (parter, ground_floor)):
+                with patch.object(sensor, 'read', return_value=reading):
+                    self.assertTrue(sensor.poll_once())
+            server.flush_history()
+            self.sensor.restore(None)
+            parter.restore(None)
+            server.initialize()
+            status = server.snapshot()
+            self.assertEqual(status['sensor']['reading'], self.reading)
+            self.assertEqual(status['parter']['reading'], ground_floor)
+            data = server.history_range('start=900&end=1100')
+            self.assertEqual(data['sensor_sample_count'], 1)
+            self.assertEqual(data['parter_sample_count'], 1)
+            self.assertEqual(data['parter_rows'], [dict(ts=1000, parter_temperature_C=9.91, parter_humidity_percent=65)])
+            self.assertEqual(data['sensor_rows'][0]['sensor_temperature_C'], self.reading['temperature_C'])
+            self.assertIn('Temperatura Parter · Humidity', [m['label'] for m in data['metrics']])
+
     def test_sensor_query_is_bounded_and_retains_all_records(self):
         with server.database() as db:
             db.executemany('INSERT INTO sensor_samples VALUES (?, ?, ?)',
@@ -120,6 +142,30 @@ class SensorHistoryTest(unittest.TestCase):
         with patch.object(self.sensor, 'read', return_value=self.reading):
             self.sensor.poll_once()
         self.assertIsNone(self.sensor.snapshot()['error'])
+
+    def test_radio_failure_retries_promptly_then_once_per_minute_then_returns_to_normal(self):
+        attempts = []
+        with patch.object(ble.time, 'monotonic', return_value=100) as clock, \
+             patch.object(self.sensor.wake, 'wait', side_effect=lambda seconds: setattr(clock, 'return_value', clock.return_value + seconds)):
+            def read():
+                attempts.append(clock.return_value)
+                if len(attempts) == 1:
+                    clock.return_value += 18
+                    raise TimeoutError('No notification')
+                if len(attempts) == 2:
+                    raise TimeoutError('No notification')
+                if len(attempts) == 3:
+                    self.assertEqual(self.sensor.snapshot()['reading'], None)
+                    self.assertIsNotNone(self.sensor.snapshot()['error'])
+                    clock.return_value += 5
+                    return self.reading
+                self.assertEqual(self.sensor.snapshot()['reading'], self.reading)
+                self.assertIsNone(self.sensor.snapshot()['error'])
+                raise KeyboardInterrupt
+            with patch.object(self.sensor, 'read', side_effect=read), self.assertLogs(level='ERROR'):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.sensor.poll_loop()
+        self.assertEqual(attempts, [100, 133, 193, 793])
 
     def test_heating_wakes_recent_sensor_and_samples_every_five_minutes(self):
         self.sensor.restore(self.reading)

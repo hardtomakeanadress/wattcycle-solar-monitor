@@ -12,6 +12,13 @@ class EventsTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name)/'events.sqlite3'
         self.events = ImportantEvents(self.path)
+    def test_thermometer_fault_follows_only_the_sensor_that_failed(self):
+        sensor = dict(name='Battery Box Temperature Sensor', enabled=True, consecutive_failures=1)
+        parter = dict(name='Temperatura Parter', enabled=True, consecutive_failures=2)
+        self.assertEqual(problems({'sensor': sensor, 'parter': parter}, {}),
+                         {'parter_read_failed': 'Temperatura Parter missed repeated Bluetooth readings'})
+        self.assertEqual(problems({'sensor': sensor, 'parter': dict(parter, consecutive_failures=0)}, {}), {})
+
     def test_transitions_are_durable_and_not_repeated(self):
         self.events.update({'disk':'Disk failed'})
         self.events.update({'disk':'Disk failed'})

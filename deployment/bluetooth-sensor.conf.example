@@ -1,3 +1,7 @@
 [Service]
 Environment=BLUETOOTH_SENSOR_ADDRESS=REPLACE_WITH_SENSOR_ADDRESS
-Environment="BLUETOOTH_SENSOR_NAME=Cabana climate"
+Environment="BLUETOOTH_SENSOR_NAME=Battery Box Temperature Sensor"
+# Optional second Xiaomi thermometer
+# Environment=BLUETOOTH_PARTER_ADDRESS=REPLACE_WITH_SECOND_SENSOR_ADDRESS
+# Optional shared-adapter recovery for two configured thermometers
+# Environment=THERMOMETER_RECOVERY_ADAPTER=REPLACE_WITH_CONTROLLER_ADDRESS

@@ -20,6 +20,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 from bluetooth_sensor import XiaomiSensor, INTERVAL as SENSOR_INTERVAL
+from bluetooth_recovery import ThermometerRecovery
 from system_info import SystemInfo
 from load_control import ControlServer
 from heating import Heating
@@ -59,7 +60,8 @@ HISTORY_CACHE_LOCK = threading.Lock()
 HISTORY_CACHE_SECONDS = 30
 HISTORY_CACHE_LIMIT = 8
 SENSOR = XiaomiSensor(os.environ.get('BLUETOOTH_SENSOR_ADDRESS', ''),
-                     os.environ.get('BLUETOOTH_SENSOR_NAME', 'Cabana climate'))
+                     os.environ.get('BLUETOOTH_SENSOR_NAME', 'Battery Box Temperature Sensor'))
+PARTER = XiaomiSensor(os.environ.get('BLUETOOTH_PARTER_ADDRESS', ''), 'Temperatura Parter')
 
 # Measured scalar fields only: raw register arrays and connection metadata are
 # retained in SQLite but are not independent physical measurements.
@@ -84,8 +86,7 @@ METRICS = [
     ('running_days', 'Operating days', 'days'),
 ]
 CHARGE_STATES = ['idle', 'open', 'MPPT', 'equalizing', 'boost', 'float', 'limited']
-SENSOR_METRICS = [('sensor_temperature_C', 'Climate temperature', '°C'),
-                  ('sensor_humidity_percent', 'Climate humidity', '%')]
+SENSOR_METRICS = [('temperature_C', 'Temperature', '°C'), ('humidity_percent', 'Humidity', '%')]
 
 
 class InvalidRange(ValueError):
@@ -120,7 +121,7 @@ def clear_history_cache():
 def history_response(query):
     # Serialize concurrent queries and bound retained responses on the Pi.
     # Failed queries are not cached. Commits invalidate all cached ranges.
-    key = (str(DB), SENSOR.address, query)
+    key = (str(DB), SENSOR.address, PARTER.address, query)
     with HISTORY_CACHE_LOCK:
         cached = HISTORY_CACHE.get(key)
         if cached is not None and time.monotonic() - cached[0] < HISTORY_CACHE_SECONDS:
@@ -156,12 +157,15 @@ def history_range(query):
         cadence = db.execute('SELECT start_ts, interval_seconds FROM solar_intervals ORDER BY start_ts').fetchall()
         first = db.execute('SELECT ts FROM samples ORDER BY ts LIMIT 1').fetchone()
         last = db.execute('SELECT ts FROM samples ORDER BY ts DESC LIMIT 1').fetchone()
-        sensor_first = db.execute('SELECT ts FROM sensor_samples WHERE sensor_address=? ORDER BY ts LIMIT 1',
-                                  (SENSOR.address,)).fetchone()
-        sensor_last = db.execute('SELECT ts FROM sensor_samples WHERE sensor_address=? ORDER BY ts DESC LIMIT 1',
-                                 (SENSOR.address,)).fetchone()
-        first = min((r for r in (first, sensor_first) if r), default=None)
-        last = max((r for r in (last, sensor_last) if r), default=None)
+        climate_sensors = [(source, sensor) for source, sensor in
+                          (('sensor', SENSOR), ('parter', PARTER)) if sensor.address]
+        for _, sensor in climate_sensors:
+            sensor_first = db.execute('SELECT ts FROM sensor_samples WHERE sensor_address=? ORDER BY ts LIMIT 1',
+                                      (sensor.address,)).fetchone()
+            sensor_last = db.execute('SELECT ts FROM sensor_samples WHERE sensor_address=? ORDER BY ts DESC LIMIT 1',
+                                     (sensor.address,)).fetchone()
+            first = min((r for r in (first, sensor_first) if r), default=None)
+            last = max((r for r in (last, sensor_last) if r), default=None)
         if start is None:
             start = first[0] if first else end - 86400
             end = max(end, last[0] + 0.001 if last else end, start + 1)
@@ -174,17 +178,20 @@ def history_range(query):
             ) picked ON s.ts = picked.ts ORDER BY s.ts
         ''', (start, end, start, bucket)).fetchall()
         count = db.execute('SELECT COUNT(*) FROM samples WHERE ts >= ? AND ts < ?', (start, end)).fetchone()[0]
-        sensor_bucket = max(60, bucket)
-        sensor_selected = db.execute('''
-            SELECT ts, data FROM sensor_samples WHERE sensor_address=? AND ts IN (
-                SELECT MAX(ts) FROM sensor_samples WHERE sensor_address=? AND ts >= ? AND ts < ?
-                GROUP BY CAST((ts - ?) / ? AS INTEGER)
-            ) ORDER BY ts
-        ''', (SENSOR.address, SENSOR.address, start, end, start, sensor_bucket)).fetchall()
-        sensor_count = db.execute('SELECT COUNT(*) FROM sensor_samples WHERE sensor_address=? AND ts >= ? AND ts < ?',
-                                  (SENSOR.address, start, end)).fetchone()[0]
+        climate_history = dict(sensor_rows=[], sensor_sample_count=0)
+        climate_metrics = []
+        invalid_sensor_rows = 0
+        for source, sensor in climate_sensors:
+            series, count_for_sensor, invalid = sensor_history(db, sensor.address, source, start, end, bucket)
+            climate_history[source + '_rows'] = series
+            climate_history[source + '_sample_count'] = count_for_sensor
+            invalid_sensor_rows += invalid
+            for field, label, unit in SENSOR_METRICS:
+                climate_metrics.append(dict(key=f'{source}_{field}', label=f'{sensor.name} · {label}',
+                                            unit=unit, states=None, source=source,
+                                            poll_interval_seconds=SENSOR_INTERVAL))
     rows = []
-    invalid_solar_rows = invalid_sensor_rows = 0
+    invalid_solar_rows = 0
     cadence_starts = [change[0] for change in cadence]
     for ts, raw in selected:
         reading = stored_reading(raw)
@@ -201,22 +208,10 @@ def history_range(query):
                 value = int(value) if isinstance(value, bool) else None
             row[key] = value if isinstance(value, (int, float)) and math.isfinite(value) else None
         rows.append(row)
-    sensor_rows = []
-    for ts, raw in sensor_selected:
-        reading = stored_reading(raw)
-        if reading is None:
-            invalid_sensor_rows += 1
-            reading = {}
-        row = {'ts': ts}
-        for key, _, _ in SENSOR_METRICS:
-            value = reading.get(key.removeprefix('sensor_'))
-            row[key] = value if isinstance(value, (int, float)) and math.isfinite(value) else None
-        sensor_rows.append(row)
     disk = os.statvfs(DB.parent)
     return dict(start=start, end=end, bucket_seconds=bucket, sample_count=count,
                 invalid_solar_rows=invalid_solar_rows, invalid_sensor_rows=invalid_sensor_rows,
-                sensor_rows=sensor_rows, sensor_sample_count=sensor_count,
-                sensor_bucket_seconds=sensor_bucket,
+                **climate_history, sensor_bucket_seconds=bucket,
                 storage=dict(database_bytes=DB.stat().st_size,
                              free_bytes=disk.f_bavail * disk.f_frsize),
                 available_start=first[0] if first else None,
@@ -226,9 +221,29 @@ def history_range(query):
                               states=CHARGE_STATES if k == 'charge_status' else
                               ['Off', 'On'] if k == 'load_on' else None)
                          for k, label, unit in METRICS] +
-                        ([dict(key=k, label=label, unit=unit, states=None, source='sensor',
-                               poll_interval_seconds=SENSOR_INTERVAL)
-                          for k, label, unit in SENSOR_METRICS] if SENSOR.address else []), rows=rows)
+                        climate_metrics, rows=rows)
+
+
+def sensor_history(db, address, source, start, end, bucket):
+    selected = db.execute('''SELECT ts, data FROM sensor_samples WHERE sensor_address=? AND ts IN (
+        SELECT MAX(ts) FROM sensor_samples WHERE sensor_address=? AND ts >= ? AND ts < ?
+        GROUP BY CAST((ts - ?) / ? AS INTEGER)
+    ) ORDER BY ts''', (address, address, start, end, start, bucket))
+    count = db.execute('SELECT COUNT(*) FROM sensor_samples WHERE sensor_address=? AND ts >= ? AND ts < ?',
+                       (address, start, end)).fetchone()[0]
+    rows = []
+    invalid = 0
+    for ts, raw in selected:
+        reading = stored_reading(raw)
+        if reading is None:
+            invalid += 1
+            reading = {}
+        row = {'ts': ts}
+        for field, _, _ in SENSOR_METRICS:
+            value = reading.get(field)
+            row[f'{source}_{field}'] = value if type(value) in (int, float) and math.isfinite(value) else None
+        rows.append(row)
+    return rows, count, invalid
 
 
 @contextmanager
@@ -268,9 +283,14 @@ def initialize():
         if row and reading is None:
             logging.error('Latest solar history record is unreadable at timestamp %s', row[0])
         STATE.update(reading=reading, last_attempt=row[0] if reading is not None else None)
-        sensor_row = db.execute('SELECT data FROM sensor_samples WHERE sensor_address=? ORDER BY ts DESC LIMIT 1',
-                                (SENSOR.address,)).fetchone()
-    SENSOR.on_reading = save_sensor_reading
+        for sensor in (SENSOR, PARTER):
+            restore_sensor(db, sensor)
+
+
+def restore_sensor(db, sensor):
+    sensor.on_reading = save_sensor_reading
+    sensor_row = db.execute('SELECT data FROM sensor_samples WHERE sensor_address=? ORDER BY ts DESC LIMIT 1',
+                            (sensor.address,)).fetchone()
     sensor_reading = stored_reading(sensor_row[0]) if sensor_row else None
     if sensor_reading is not None:
         values = [sensor_reading.get(key) for key in
@@ -278,8 +298,8 @@ def initialize():
         if not all(type(value) in (int, float) and math.isfinite(value) for value in values):
             sensor_reading = None
     if sensor_row and sensor_reading is None:
-        logging.error('Latest climate history record is unreadable; retrying the sensor')
-    SENSOR.restore(sensor_reading)
+        logging.error('Latest climate history record for %s is unreadable; retrying the sensor', sensor.name)
+    sensor.restore(sensor_reading)
 
 
 def save_sensor_reading(address, reading):
@@ -445,6 +465,9 @@ def snapshot():
     data.update(age_seconds=age, stale=age is None or age > STALE_AFTER, server_time_seconds=time.time(),
                 stale_after_seconds=STALE_AFTER, poll_interval_seconds=INTERVAL)
     data['sensor'] = SENSOR.snapshot()
+    data['parter'] = PARTER.snapshot()
+    if SENSOR.recovery:
+        data['bluetooth_recovery'] = dict(adapter=SENSOR.recovery.adapter, last_attempt=dict(SENSOR.recovery.state) or None)
     data['shunt'] = SHUNT.snapshot()
     data['timers'] = CHARGE_TIMER.snapshot(data['shunt'])
     data['history'] = history_status()
@@ -682,6 +705,12 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def adapter_cycle_allowed():
+    heating = heating_status()
+    return (not STOP.is_set() and heating.get('available') and heating.get('armed') is False
+            and heating.get('owns_load') is False and heating.get('pending') is False)
+
+
 def main():
     global SHUTDOWN_PENDING, EVENTS
     logging.basicConfig(level=logging.INFO)
@@ -695,7 +724,7 @@ def main():
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, stop)
     collector = threading.Thread(target=poll_loop, daemon=True, name='solar-collector')
-    sensor_thread = None
+    sensor_threads = []
     shunt_thread = None
     control = None
     try:
@@ -707,8 +736,16 @@ def main():
             control = ControlServer(control_load)
         except (OSError, RuntimeError):
             logging.exception('Local LOAD control unavailable; monitoring continues')
+        adapter = os.environ.get('THERMOMETER_RECOVERY_ADAPTER')
+        if adapter:
+            recovery = ThermometerRecovery(adapter, (SENSOR, PARTER), DB.parent / 'thermometer-recovery.json',
+                                           adapter_cycle_allowed, SHUNT.restart_scan.set)
+            SENSOR.recovery = PARTER.recovery = recovery
         collector.start()
-        sensor_thread = SENSOR.start(STOP)
+        for sensor in (SENSOR, PARTER):
+            thread = sensor.start(STOP)
+            if thread is not None:
+                sensor_threads.append(thread)
         shunt_thread = SHUNT.start(STOP)
         threading.Thread(target=monitor_events, args=(EVENTS, snapshot, SYSTEM, STOP),
                          daemon=True, name='important-events').start()
@@ -734,8 +771,8 @@ def main():
         # Hardware calls have bounded timeouts; finish accepted readings before
         # flushing. systemd's normal stop timeout allows both collectors to exit.
         collector.join()
-        if sensor_thread is not None:
-            sensor_thread.join()
+        for thread in sensor_threads:
+            thread.join()
         if shunt_thread is not None:
             shunt_thread.join()
         saved = flush_history()

@@ -16,6 +16,10 @@ import time
 MEASUREMENT_UUID = 'ebe0ccc1-7a0a-4b0c-8a1a-6ff2997da3a6'
 CCCD_UUID = '00002902-0000-1000-8000-00805f9b34fb'
 INTERVAL = 600
+FIRST_RETRY_INTERVAL = 15
+RETRY_INTERVAL = 60
+# The two thermometers share the Pi's Bluetooth adapter.
+RADIO_LOCK = threading.Lock()
 STALE_AFTER = INTERVAL * 3
 CHARACTERISTIC = re.compile(
     r'handle = 0x([\da-f]+), char properties = 0x([\da-f]+), '
@@ -67,6 +71,10 @@ class XiaomiSensor:
         self.interval = INTERVAL
         self.received_monotonic = None
         self.wake = threading.Event()
+        self.recovery = None
+        self.state.update(consecutive_failures=0, consecutive_link_failures=0,
+                          link_failure_since_monotonic=None, last_link_failure_monotonic=None,
+                          last_gatt_progress_monotonic=None, last_read_error=None)
 
     def set_interval(self, interval, refresh=False):
         if interval not in (300, INTERVAL):
@@ -98,9 +106,15 @@ class XiaomiSensor:
         if not re.fullmatch(r'(?:[0-9A-F]{2}:){5}[0-9A-F]{2}', self.address):
             raise ValueError('Invalid BLUETOOTH_SENSOR_ADDRESS')
         def query(*args):
-            return subprocess.run(['gatttool', '-b', self.address, *args],
-                                  capture_output=True, text=True, timeout=12, check=True).stdout
+            try:
+                return subprocess.run(['gatttool', '-b', self.address, *args],
+                                      capture_output=True, text=True, timeout=12, check=True).stdout
+            except subprocess.CalledProcessError as exc:
+                detail = (exc.stderr or exc.stdout or str(exc)).strip()[-240:]
+                raise RuntimeError('Xiaomi discovery failed: ' + detail) from exc
         value, end = measurement_range(query('--characteristics'))
+        with self.lock:
+            self.state['last_gatt_progress_monotonic'] = time.monotonic()
         descriptor = notification_descriptor(
             query('--char-desc', f'--start=0x{value + 1:04x}', f'--end=0x{end:04x}'), value, end)
         self.handles = value, descriptor
@@ -118,25 +132,35 @@ class XiaomiSensor:
                 selector.register(process.stdout, selectors.EVENT_READ)
                 deadline = time.monotonic() + 18
                 pending = b''
+                last_response = ''
                 while time.monotonic() < deadline:
                     if not selector.select(max(0, deadline - time.monotonic())):
                         break
                     chunk = os.read(process.stdout.fileno(), 4096)
                     if not chunk:
-                        break
+                        detail = pending.decode('ascii', errors='replace').strip() or last_response
+                        raise RuntimeError('Xiaomi Bluetooth reader exited before a measurement: '
+                                           + (detail[-240:] or 'no output'))
                     pending += chunk
                     if len(pending) > 65536:
                         raise ValueError('Unexpected Bluetooth response size')
                     while b'\n' in pending:
                         line, pending = pending.split(b'\n', 1)
-                        match = NOTIFICATION.fullmatch(line.decode('ascii', errors='replace').strip())
+                        text = line.decode('ascii', errors='replace').strip()
+                        if text:
+                            last_response = text[-240:]
+                        if text == 'Characteristic value was written successfully':
+                            with self.lock:
+                                self.state['last_gatt_progress_monotonic'] = time.monotonic()
+                        match = NOTIFICATION.fullmatch(text)
                         if match and int(match[1], 16) == value:
                             reading = decode(bytes.fromhex(match[2]))
                             now = time.time()
                             reading.update(timestamp_seconds=now, timestamp_utc=
                                            datetime.datetime.fromtimestamp(now, datetime.timezone.utc).isoformat())
                             return reading
-            raise TimeoutError('No Xiaomi measurement received; check Bluetooth power and sensor range')
+            raise TimeoutError('Xiaomi measurement timed out after 18 seconds; last response: '
+                               + (last_response or 'no output'))
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -148,17 +172,42 @@ class XiaomiSensor:
             process.stdout.close()
 
     def poll_once(self):
-        attempt = time.time()
-        try:
-            reading = self.read()
+        with RADIO_LOCK:
+            attempt = time.time()
+            try:
+                reading = self.read()
+            except Exception as exc:
+                logging.exception('Bluetooth sensor read failed for %s', self.address)
+                # A busy radio still has valid handles. Rediscover on protocol errors
+                # or a second missed measurement, including a possible firmware change.
+                link_error = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) or bool(
+                    re.search(r'connect error|connection refused|timed out|not connected|connection reset|'
+                              r'host is down|connection aborted', str(exc), re.I))
+                with self.lock:
+                    failures = self.state['consecutive_failures'] + 1
+                    link_failures = self.state['consecutive_link_failures'] + 1 if link_error else 0
+                    since = self.state['link_failure_since_monotonic']
+                    finished = time.monotonic()
+                    if link_failures == 1:
+                        since = finished
+                    self.state.update(error='Sensor unavailable. Retrying automatically.', last_attempt=attempt,
+                                      last_read_error=str(exc)[:300], consecutive_failures=failures,
+                                      consecutive_link_failures=link_failures,
+                                      last_link_failure_monotonic=finished if link_error else None,
+                                      link_failure_since_monotonic=since if link_error else None)
+                if not link_error or failures >= 2:
+                    self.handles = None
+                if self.recovery:
+                    try:
+                        self.recovery.check()
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                        logging.exception('Thermometer adapter recovery check failed')
+                return False
             received = time.monotonic()
-        except Exception:
-            logging.exception('Bluetooth sensor read failed')
-            # Rediscover after a failure, including firmware/handle changes.
-            self.handles = None
             with self.lock:
-                self.state.update(error='Sensor unavailable. Retrying automatically.', last_attempt=attempt)
-            return
+                self.state.update(consecutive_failures=0, consecutive_link_failures=0,
+                                  link_failure_since_monotonic=None, last_link_failure_monotonic=None,
+                                  last_gatt_progress_monotonic=received, last_read_error=None)
         error = None
         if self.on_reading is not None:
             try:
@@ -169,6 +218,7 @@ class XiaomiSensor:
         with self.lock:
             self.state.update(reading=reading, error=error, last_attempt=attempt)
             self.received_monotonic = received
+        return True
 
     def poll_loop(self, stop_event=None):
         # A restart must not trigger another radio connection for a recent sample.
@@ -181,10 +231,15 @@ class XiaomiSensor:
                 due = 0
             if time.monotonic() >= due:
                 start = time.monotonic()
-                self.poll_once()
+                received = self.poll_once()
                 with self.lock:
                     interval = self.interval
-                due = max(time.monotonic() + 1, start + interval)
+                    failures = self.state['consecutive_failures']
+                if received is False and failures == 1:
+                    due = time.monotonic() + FIRST_RETRY_INTERVAL
+                else:
+                    delay = RETRY_INTERVAL if received is False else interval
+                    due = max(time.monotonic() + 1, start + delay)
             self.wake.wait(min(1, max(0, due - time.monotonic())))
 
     def start(self, stop_event=None):

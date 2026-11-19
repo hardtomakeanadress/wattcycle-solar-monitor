@@ -72,6 +72,25 @@ class ShuntTest(unittest.TestCase):
         self.assertIn('configuration unavailable', sensor.snapshot()['error'])
         self.assertIsNone(shunt.VictronShunt().start(threading.Event()))
 
+    def test_adapter_recovery_restarts_scan_and_ignores_cached_frame(self):
+        with tempfile.TemporaryDirectory() as folder:
+            key_path = Path(folder) / 'victron.key'
+            key_path.write_text(KEY.hex())
+            sensor = shunt.VictronShunt('AA:BB:CC:DD:EE:FF', key_path)
+            stop = Mock()
+            stop.is_set.side_effect = [False, False, True]
+            stop.wait.side_effect = lambda _: sensor.restart_scan.set()
+            processes = [Mock(), Mock()]
+            for process in processes:
+                process.poll.return_value = None
+            frames = [FRAME, FRAME[:5] + bytes([FRAME[5] ^ 1]) + FRAME[6:]]
+            with patch.object(shunt.subprocess, 'Popen', side_effect=processes), \
+                    patch.object(shunt.subprocess, 'run'), patch.object(shunt, 'manufacturer_data', side_effect=frames):
+                sensor.poll_loop(stop)
+            self.assertIsNone(sensor.snapshot()['reading'])
+            for process in processes:
+                process.terminate.assert_called_once()
+
     def test_scan_process_is_released_on_service_stop(self):
         with tempfile.TemporaryDirectory() as folder:
             key_path = Path(folder)/'victron.key'

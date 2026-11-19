@@ -84,9 +84,15 @@ current process lifetime; they reset on restart.
 
 When `BLUETOOTH_SENSOR_ADDRESS` is configured, `bluetooth_sensor.py` runs a
 separate collector using the existing BlueZ command-line tools: every ten minutes
-while heating is disarmed, or every five minutes while armed.
-`/api/status` includes a `sensor` object with its own reading, error, age, and
-staleness. Unconfigured installations hide the climate panel. Bluetooth reads
+for the battery box, or every five minutes while heating is armed.
+Set `BLUETOOTH_PARTER_ADDRESS` to collect a second Xiaomi thermometer named
+`Temperatura Parter` every ten minutes. The two readers take turns on the Pi's
+Bluetooth adapter. Each has its own live temperature, humidity and history.
+Only the battery box sensor controls heating.
+A missed Bluetooth read retries 15 seconds after the first failure, then once per
+minute until a measurement succeeds. Normal sampling resumes on success. The journal retains the tool's last response
+and distinguishes an early connection exit from a notification timeout.
+`/api/status` exposes these fields independently in `sensor` and `parter`: reading, error, age and staleness. Unconfigured installations hide the climate panel. Bluetooth reads
 do not touch the serial adapter. Each successful read is cached immediately and
 saved in the same SQLite database during the next five-minute cycle's
 transaction. Storage failures keep the live reading and show an error; the
@@ -96,6 +102,17 @@ the remainder of its ten-minute interval before connecting again.
 Heating requires a fresh reading on arming, uses a stricter 390-second stale
 limit, and trips OFF on sensor errors. The supervisor checks cached state every
 second without extra Bluetooth reads. See [heating behavior](../docs/heating.md).
+
+For Cabana's shared Bluetooth adapter, set `THERMOMETER_RECOVERY_ADAPTER` to
+its controller address. Recovery requires both thermometers to have repeated
+recent link failures spanning at least three minutes with no recent GATT
+progress. A fresh scan must hear both thermometers. Heating must be idle and the
+controller must have no connected devices. The reader then cycles Bluetooth
+power on the identified adapter through BlueZ and restarts the SmartShunt scan.
+The 30-minute cooldown and any pending power restoration are saved beside the
+history database. Per-sensor failures appear in the dashboard event log after
+two missed reads. The status API includes the last radio error and recovery
+record. A valid thermometer notification clears its failure count.
 
 The database retains all samples indefinitely. Its tables are:
 

@@ -33,6 +33,8 @@ wattcycle-control/
 heating-state.json
 heating-state.tmp
 charge-timer.json
+thermometer-recovery.json
+thermometer-recovery.tmp
 .charge-timer-*
 
 # Keep reference manuals in their attributed documentation folder only.

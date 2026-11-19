@@ -98,6 +98,21 @@ class BluetoothSensorTest(unittest.TestCase):
             sensor.poll_once()
         self.assertIsNone(sensor.snapshot()['error'])
 
+    def test_connection_failure_keeps_tool_error_and_closes_process(self):
+        sensor = ble.XiaomiSensor('AA:BB:CC:DD:EE:FF')
+        sensor.handles = 0x33, 0x35
+        real_popen, children = subprocess.Popen, []
+        def fake_tool(command, **kwargs):
+            child = real_popen([sys.executable, '-u', '-c',
+                "print('connect error: Connection refused (111)', end='')"], **kwargs)
+            children.append(child)
+            return child
+        with patch.object(ble.subprocess, 'Popen', side_effect=fake_tool):
+            with self.assertRaisesRegex(RuntimeError, 'Connection refused'):
+                sensor.read()
+        self.assertIsNotNone(children[0].poll())
+        self.assertTrue(children[0].stdout.closed)
+
     def test_disabled_sensor_never_starts(self):
         sensor = ble.XiaomiSensor()
         with patch.object(ble.threading, 'Thread') as thread:
