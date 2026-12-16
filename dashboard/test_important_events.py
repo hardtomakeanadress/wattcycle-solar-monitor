@@ -6,7 +6,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
-from important_events import ImportantEvents, backup_problem, monitor, problems
+from important_events import ImportantEvents, monitor, problems
 
 class EventsTest(unittest.TestCase):
     def setUp(self):
@@ -123,7 +123,7 @@ class EventsTest(unittest.TestCase):
             stop, system = Mock(),Mock()
             stop.is_set.side_effect = [False,True]
             system.snapshot.return_value = {}
-            with patch('important_events.backup_problem',return_value=None), patch.object(Path,'exists',return_value=False):
+            with patch.object(Path,'exists',return_value=False):
                 monitor(events,lambda:state,system,stop)
         cycle()
         self.assertEqual(events.sequence,2)
@@ -137,24 +137,27 @@ class EventsTest(unittest.TestCase):
         self.assertEqual(events.sequence,4)
         self.assertEqual(events.active,{})
 
-    def test_only_verified_recent_primary_backup_clears_warning(self):
-        with patch.object(Path,'is_file',return_value=False), patch('important_events.subprocess.run') as run:
-            self.assertIsNone(backup_problem())
+    def test_offline_standby_clears_legacy_alert_without_masking_faults(self):
+        old = self.events.emit('standby_backup', 'Standby backup overdue')
+        for _ in range(2):
+            events = ImportantEvents(self.path)
+            stop, system = Mock(), Mock()
+            stop.is_set.side_effect = [False, True]
+            system.snapshot.return_value = {}
+            # Simulate a collecting Pi with no recent backup receipt.
+            with patch.object(Path, 'exists', return_value=False), \
+                 patch.object(Path, 'is_file', return_value=True), \
+                 patch.object(Path, 'stat', return_value=Mock(st_mtime=0)), \
+                 patch('subprocess.run', return_value=subprocess.CompletedProcess([], 1, '', '')) as run:
+                monitor(events, lambda: {'reading': {'fault_bits': 2}}, system, stop)
+            self.assertEqual(set(events.active), {'controller_fault'})
             run.assert_not_called()
-        with patch.object(Path,'is_file',return_value=True), patch.object(Path,'stat') as stat, \
-             patch('important_events.time.time',return_value=2000), patch('important_events.subprocess.run') as run:
-            stat.return_value.st_mtime=1950
-            self.assertIsNone(backup_problem())
-            run.assert_not_called()
-            stat.return_value.st_mtime=1500
-            run.return_value=subprocess.CompletedProcess([],1,'','')
-            self.assertIn('overdue',backup_problem())
-            run.return_value=subprocess.CompletedProcess([],0,'Verified backup 1699','')
-            self.assertIn('overdue',backup_problem())
-            run.return_value=subprocess.CompletedProcess([],0,'Verified backup 1950','')
-            self.assertIsNone(backup_problem())
-            run.side_effect = subprocess.TimeoutExpired('journalctl',3)
-            self.assertIn('Cannot verify',backup_problem())
+        result = ImportantEvents(self.path).response()
+        self.assertEqual(result['events'][0], old)
+        self.assertEqual(len(result['events']), 3)
+        closed = result['events'][1]
+        self.assertEqual((closed['code'], closed['active']), ('standby_backup', False))
+        self.assertNotIn('recovered', closed['message'])
 
     def test_shunt_only_loss_is_visible(self):
         lost = problems({'history':{'dropped_shunt_samples':2}}, {})

@@ -5,7 +5,6 @@ import json
 import logging
 from pathlib import Path
 import sqlite3
-import subprocess
 import threading
 import time
 import uuid
@@ -211,34 +210,10 @@ def problems(status, system):
     return result
 
 
-def backup_problem():
-    """Only the collecting Pi runs the timer. The receiver verifies before publication."""
-    timer = Path('/etc/systemd/system/cabana-solar-backup.timer')
-    ready = Path('/run/cabana-solar-primary-ready')
-    if not timer.is_file() or not ready.is_file():
-        return None
-    try:
-        now = time.time()
-        if now - ready.stat().st_mtime < 300:
-            return None
-        result = subprocess.run(
-            ['journalctl', '-u', 'cabana-solar-backup.service', '--no-pager', '-o', 'cat',
-             '-n', '1', '--since', '5 minutes ago', '--grep', '^Verified backup [0-9]+$'],
-            capture_output=True, text=True, timeout=3)
-        if result.returncode not in (0, 1) or result.stderr.strip():
-            return 'Cannot verify the standby backup log'
-        if result.returncode == 0 and result.stdout.startswith('Verified backup '):
-            age = now - int(result.stdout.split()[-1])
-            if 0 <= age <= 300:
-                return None
-        return 'Standby backup overdue. No verified copy in 5 minutes.'
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return 'Cannot verify the standby backup log'
-
-
 def monitor(events, snapshot, system, stop):
-    next_backup_check = 0
-    backup = None
+    # Close a persisted warning without claiming that a backup succeeded.
+    if 'standby_backup' in events.active:
+        events.emit('standby_backup', 'Standby backup warning disabled', False, 'info')
     while not stop.is_set():
         try:
             # Allow collectors to start before diagnosing missing data after a restart.
@@ -250,11 +225,6 @@ def monitor(events, snapshot, system, stop):
                 if controller is not None and (controller.get('stale') or controller.get('error')
                                                or not controller.get('reading') or controller.get('last_attempt') is None):
                     unconfirmed.update((source + '_missing', source + '_fault'))
-            if time.monotonic() >= next_backup_check:
-                backup = backup_problem()
-                next_backup_check = time.monotonic() + 60
-            if backup:
-                values['standby_backup'] = backup
             if time.monotonic() - events.started < 60:
                 values.pop('shunt_missing', None)
                 values.pop('controller_missing', None)
