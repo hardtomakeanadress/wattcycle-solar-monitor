@@ -4,7 +4,7 @@ const elements = new Map();
 const document = {createElement() { return {textContent:''}; }, getElementById(id) {
   if (!elements.has(id)) {
     const classes = new Set();
-    elements.set(id, {children:[], replaceChildren(){ this.children=[]; }, appendChild(child){ this.children.push(child); }, textContent: '', innerHTML: '', value: '', showModal() { this.open=true; }, close() { this.open=false; }, setAttribute(name, value) { this[name] = value; }, classList: {
+    elements.set(id, {style:{}, children:[], replaceChildren(){ this.children=[]; }, appendChild(child){ this.children.push(child); }, textContent: '', innerHTML: '', value: '', showModal() { this.open=true; }, close() { this.open=false; }, setAttribute(name, value) { this[name] = value; }, classList: {
       toggle(name, enabled) { if (enabled) classes.add(name); else classes.delete(name); },
       remove(name) { classes.delete(name); },
       contains(name) { return classes.has(name); }
@@ -62,6 +62,26 @@ async function runFrontendTests() {
   await refresh();
   assert($('connection').textContent === '● Live', 'Fresh reading marked stale due to browser clock');
   assert($('updated').textContent.includes('every 5 minutes'), 'Interval label incorrect');
+  assert($('strings').classList.contains('hidden') && !$('solar-tile').classList.contains('hidden'), 'Unconfigured LiTime tiles shown');
+  fixture.litime = {age_seconds:0, stale_after_seconds:600, reading:{charge_W:83, PV_V:45.6, today_generation_Wh:121}};
+  await refresh();
+  assert($('combined-W').textContent==='103' && $('litime_s3-card').classList.contains('hidden'), 'S2-only total wrong');
+  fixture.litime_s3 = {age_seconds:90, stale_after_seconds:600, reading:{charge_W:30, PV_V:51.6, today_generation_Wh:4}};
+  await refresh();
+  assert($('combined-W').textContent==='133' && $('combined-Wh').textContent==='498', 'Three-controller totals at 90s');
+  assert($('litime-panel-voltage').textContent==='45.6' && $('litime_s3-panel-voltage').textContent==='51.6', 'Strings mixed');
+  fixture.litime_s3.age_seconds = 91;
+  freshness();
+  assert($('combined-W').textContent==='—' && $('combined-Wh').textContent==='—', 'Out-of-sync totals displayed');
+  fixture.litime_s3.age_seconds = 2;
+  fixture.litime.error = 'Read missed';
+  freshness();
+  assert($('combined-note').textContent.includes('LiTime S2') && $('litime_s3-charge_W').textContent==='30', 'One failure hid another string');
+  delete fixture.litime;
+  await refresh();
+  assert($('combined-W').textContent==='50' && $('litime-share').style.width==='0%', 'S3-only share wrong');
+  delete fixture.litime_s3;
+  await refresh();
   monotonicNow += 891000;
   freshness();
   assert(!$('warning').classList.contains('hidden'), 'Aging reading was not flagged');

@@ -50,6 +50,9 @@ flowchart LR
 - **Small footprint:** works on the tested 32-bit Raspberry Pi 2; responsive,
   self-contained HTML with no CDN, external fonts, or analytics.
 - **Automatic startup:** optional systemd user service.
+- **LiTime S2 and S3** provide optional, read-only Bluetooth monitoring for
+  BT-LTMPPT2430 controllers. The dashboard shows each string separately and
+  combines fresh output readings. [Configure LiTime](dashboard/README.md#litime-s2-and-s3).
 - **Optional Xiaomi climate panel:** live LYWSD03MMC temperature, humidity,
   battery voltage, independent freshness, and saved temperature/humidity history.
   Uses the host's existing BlueZ `gatttool` and `stdbuf` commands; no Python packages.

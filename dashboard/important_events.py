@@ -9,6 +9,8 @@ import threading
 import time
 import uuid
 
+import litime
+
 LIMIT = 2000
 
 class ImportantEvents:
@@ -118,6 +120,13 @@ def problems(status, system):
         result['controller_fault'] = 'Solar controller fault code: ' + str(reading['fault_bits'])
     if status.get('stale'):
         result['controller_missing'] = 'Solar controller data is stale'
+    for source, (name, _) in litime.DEVICES.items():
+        controller = status.get(source) or {}
+        fault = (controller.get('reading') or {}).get('fault_bits')
+        if fault:
+            result[source + '_fault'] = f'{name} fault code {fault}'
+        if controller.get('stale') and controller.get('last_attempt') is not None:
+            result[source + '_missing'] = f'{name} Bluetooth data is stale'
     shunt = status.get('shunt') or {}
     sr = shunt.get('reading') or {}
     if sr.get('alarm_bits'):
@@ -158,6 +167,8 @@ def monitor(events, snapshot, system, stop):
             if time.monotonic() - events.started < 60:
                 values.pop('shunt_missing', None)
                 values.pop('controller_missing', None)
+                for source in litime.DEVICES:
+                    values.pop(source + '_missing', None)
             recovery_path = Path('/run/cabana-recovery/status.json')
             if recovery_path.exists():
                 recovery = json.loads(recovery_path.read_text())

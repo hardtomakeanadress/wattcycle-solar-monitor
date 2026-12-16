@@ -25,6 +25,7 @@ from system_info import SystemInfo
 from load_control import ControlServer
 from heating import Heating
 from victron_shunt import VictronShunt
+import litime
 from charge_timer import ChargeTimer
 from important_events import ImportantEvents, monitor as monitor_events
 
@@ -62,6 +63,9 @@ HISTORY_CACHE_LIMIT = 8
 SENSOR = XiaomiSensor(os.environ.get('BLUETOOTH_SENSOR_ADDRESS', ''),
                      os.environ.get('BLUETOOTH_SENSOR_NAME', 'Battery Box Temperature Sensor'))
 PARTER = XiaomiSensor(os.environ.get('BLUETOOTH_PARTER_ADDRESS', ''), 'Temperatura Parter')
+
+LITIMES = litime.configured(INTERVAL, (SENSOR.address, PARTER.address, SHUNT.address))
+LITIME_DUE = threading.Event()
 
 # Measured scalar fields only: raw register arrays and connection metadata are
 # retained in SQLite but are not independent physical measurements.
@@ -121,7 +125,8 @@ def clear_history_cache():
 def history_response(query):
     # Serialize concurrent queries and bound retained responses on the Pi.
     # Failed queries are not cached. Commits invalidate all cached ranges.
-    key = (str(DB), SENSOR.address, PARTER.address, query)
+    key = (str(DB), SENSOR.address, PARTER.address,
+           tuple((source, device.address) for source, device in LITIMES.items()), query)
     with HISTORY_CACHE_LOCK:
         cached = HISTORY_CACHE.get(key)
         if cached is not None and time.monotonic() - cached[0] < HISTORY_CACHE_SECONDS:
@@ -157,9 +162,10 @@ def history_range(query):
         cadence = db.execute('SELECT start_ts, interval_seconds FROM solar_intervals ORDER BY start_ts').fetchall()
         first = db.execute('SELECT ts FROM samples ORDER BY ts LIMIT 1').fetchone()
         last = db.execute('SELECT ts FROM samples ORDER BY ts DESC LIMIT 1').fetchone()
-        climate_sensors = [(source, sensor) for source, sensor in
-                          (('sensor', SENSOR), ('parter', PARTER)) if sensor.address]
-        for _, sensor in climate_sensors:
+        configured = [(source, sensor) for source, sensor in
+                      (('sensor', SENSOR), ('parter', PARTER)) if sensor.address]
+        configured.extend(LITIMES.items())
+        for _, sensor in configured:
             sensor_first = db.execute('SELECT ts FROM sensor_samples WHERE sensor_address=? ORDER BY ts LIMIT 1',
                                       (sensor.address,)).fetchone()
             sensor_last = db.execute('SELECT ts FROM sensor_samples WHERE sensor_address=? ORDER BY ts DESC LIMIT 1',
@@ -178,18 +184,19 @@ def history_range(query):
             ) picked ON s.ts = picked.ts ORDER BY s.ts
         ''', (start, end, start, bucket)).fetchall()
         count = db.execute('SELECT COUNT(*) FROM samples WHERE ts >= ? AND ts < ?', (start, end)).fetchone()[0]
-        climate_history = dict(sensor_rows=[], sensor_sample_count=0)
-        climate_metrics = []
+        sensor_data = dict(sensor_rows=[], sensor_sample_count=0)
+        sensor_metrics = []
         invalid_sensor_rows = 0
-        for source, sensor in climate_sensors:
-            series, count_for_sensor, invalid = sensor_history(db, sensor.address, source, start, end, bucket)
-            climate_history[source + '_rows'] = series
-            climate_history[source + '_sample_count'] = count_for_sensor
+        for source, sensor in configured:
+            fields = litime.METRICS if source in LITIMES else SENSOR_METRICS
+            series, count_for_sensor, invalid = sensor_history(db, sensor.address, source, start, end, bucket, fields)
+            sensor_data[source + '_rows'] = series
+            sensor_data[source + '_sample_count'] = count_for_sensor
             invalid_sensor_rows += invalid
-            for field, label, unit in SENSOR_METRICS:
-                climate_metrics.append(dict(key=f'{source}_{field}', label=f'{sensor.name} · {label}',
+            for field, label, unit in fields:
+                sensor_metrics.append(dict(key=f'{source}_{field}', label=f'{sensor.name} · {label}',
                                             unit=unit, states=None, source=source,
-                                            poll_interval_seconds=SENSOR_INTERVAL))
+                                            poll_interval_seconds=INTERVAL if source in LITIMES else SENSOR_INTERVAL))
     rows = []
     invalid_solar_rows = 0
     cadence_starts = [change[0] for change in cadence]
@@ -211,20 +218,21 @@ def history_range(query):
     disk = os.statvfs(DB.parent)
     return dict(start=start, end=end, bucket_seconds=bucket, sample_count=count,
                 invalid_solar_rows=invalid_solar_rows, invalid_sensor_rows=invalid_sensor_rows,
-                **climate_history, sensor_bucket_seconds=bucket,
+                **sensor_data, sensor_bucket_seconds=bucket,
                 storage=dict(database_bytes=DB.stat().st_size,
                              free_bytes=disk.f_bavail * disk.f_frsize),
                 available_start=first[0] if first else None,
                 available_end=last[0] if last else None,
                 sampling='Last reading per display bucket; full samples retained indefinitely.',
-                metrics=[dict(key=k, label=label, unit=unit, poll_interval_seconds=INTERVAL,
+                metrics=[dict(key=k, label=('WattCycle · ' if LITIMES else '') + label,
+                              unit=unit, poll_interval_seconds=INTERVAL,
                               states=CHARGE_STATES if k == 'charge_status' else
                               ['Off', 'On'] if k == 'load_on' else None)
                          for k, label, unit in METRICS] +
-                        climate_metrics, rows=rows)
+                        sensor_metrics, rows=rows)
 
 
-def sensor_history(db, address, source, start, end, bucket):
+def sensor_history(db, address, source, start, end, bucket, fields=SENSOR_METRICS):
     selected = db.execute('''SELECT ts, data FROM sensor_samples WHERE sensor_address=? AND ts IN (
         SELECT MAX(ts) FROM sensor_samples WHERE sensor_address=? AND ts >= ? AND ts < ?
         GROUP BY CAST((ts - ?) / ? AS INTEGER)
@@ -239,7 +247,7 @@ def sensor_history(db, address, source, start, end, bucket):
             invalid += 1
             reading = {}
         row = {'ts': ts}
-        for field, _, _ in SENSOR_METRICS:
+        for field, _, _ in fields:
             value = reading.get(field)
             row[f'{source}_{field}'] = value if type(value) in (int, float) and math.isfinite(value) else None
         rows.append(row)
@@ -285,6 +293,16 @@ def initialize():
         STATE.update(reading=reading, last_attempt=row[0] if reading is not None else None)
         for sensor in (SENSOR, PARTER):
             restore_sensor(db, sensor)
+        # BLE readings share the existing address-keyed history and backup path.
+        for controller in LITIMES.values():
+            row = db.execute('SELECT data FROM sensor_samples WHERE sensor_address=? ORDER BY ts DESC LIMIT 1',
+                             (controller.address,)).fetchone()
+            saved = stored_reading(row[0]) if row else None
+            if saved and (saved.get('model') != 'BT-LTMPPT2430' or
+                          not all(type(saved.get(k)) in (int, float) and math.isfinite(saved[k])
+                                  for k in ['timestamp_seconds'] + [m[0] for m in litime.METRICS])):
+                saved = None
+            controller.restore(saved or None)
 
 
 def restore_sensor(db, sensor):
@@ -363,6 +381,8 @@ def history_status():
 def poll_once():
     with SERIAL_LOCK:
         poll_controller()
+    if LITIMES:
+        LITIME_DUE.set()
     # Climate collection and storage retries continue even if Modbus is offline.
     flush_history()
 
@@ -437,7 +457,26 @@ def run_load_command(enabled):
     finally:
         SERIAL_LOCK.release()
     flush_history()
+    if LITIMES:
+        LITIME_DUE.set()
     return reading
+
+
+def poll_litime():
+    # Match extra WattCycle readings during Auto without delaying heater control.
+    # Poll each address in turn, releasing the thermometer radio lock between reads.
+    previous = None
+    while not STOP.is_set():
+        LITIME_DUE.wait(INTERVAL + 10)
+        LITIME_DUE.clear()
+        if STOP.is_set():
+            return
+        if previous is not None and time.monotonic() - previous < 45:
+            continue
+        previous = time.monotonic()
+        for controller in LITIMES.values():
+            controller.poll(STOP, save_sensor_reading)
+        flush_history()
 
 
 def poll_loop():
@@ -445,6 +484,8 @@ def poll_loop():
         last_attempt = STATE['last_attempt']
     if last_attempt is not None:
         remaining = min(INTERVAL, max(0, INTERVAL - (time.time() - last_attempt)))
+        if LITIMES and remaining > 45:
+            LITIME_DUE.set()
         if STOP.wait(remaining):
             return
     while not STOP.is_set():
@@ -468,6 +509,7 @@ def snapshot():
     data['parter'] = PARTER.snapshot()
     if SENSOR.recovery:
         data['bluetooth_recovery'] = dict(adapter=SENSOR.recovery.adapter, last_attempt=dict(SENSOR.recovery.state) or None)
+    data.update((source, controller.snapshot()) for source, controller in LITIMES.items())
     data['shunt'] = SHUNT.snapshot()
     data['timers'] = CHARGE_TIMER.snapshot(data['shunt'])
     data['history'] = history_status()
@@ -716,6 +758,7 @@ def main():
     logging.basicConfig(level=logging.INFO)
     initialize()
     STOP.clear()
+    LITIME_DUE.clear()
     EVENTS = ImportantEvents(DB.parent / 'important-events.sqlite3')
     SHUTDOWN_PENDING = False
     server = ThreadingHTTPServer((os.environ.get('DASHBOARD_BIND', '0.0.0.0'), int(os.environ.get('DASHBOARD_PORT', '8080'))), Handler)
@@ -747,6 +790,10 @@ def main():
             if thread is not None:
                 sensor_threads.append(thread)
         shunt_thread = SHUNT.start(STOP)
+        if LITIMES:
+            thread = threading.Thread(target=poll_litime, daemon=True, name='litime-collector')
+            thread.start()
+            sensor_threads.append(thread)
         threading.Thread(target=monitor_events, args=(EVENTS, snapshot, SYSTEM, STOP),
                          daemon=True, name='important-events').start()
         logging.info('Dashboard listening on %s:%s', *server.server_address)
@@ -759,6 +806,7 @@ def main():
         # Finish HTTP reads before the final write, so readers cannot prevent
         # SQLite committing accepted samples during an orderly shutdown.
         STOP.set()
+        LITIME_DUE.set()
         if EVENTS is not None:
             with EVENTS.condition:
                 EVENTS.condition.notify_all()

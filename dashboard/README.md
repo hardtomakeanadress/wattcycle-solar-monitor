@@ -62,7 +62,34 @@ is not recorded in this release. Existing solar/climate history is unchanged.
 Disconnect VictronConnect to allow measurement broadcasting. Format source:
 [Victron Extra Manufacturer Data](https://communityarchive.victronenergy.com/storage/attachments/extra-manufacturer-data-2022-12-14.pdf).
 
-`server.py` runs a single collector thread. It launches `read_controller.py`
+## LiTime S2 and S3
+
+Set each installed controller’s Bluetooth address in
+`~/.config/wattcycle-solar-monitor.env` for the supplied user service.
+Replace the examples with distinct addresses. Omit unused strings.
+
+```ini
+LITIME_S2_ADDRESS=02:00:00:00:00:02
+LITIME_S3_ADDRESS=02:00:00:00:00:03
+```
+
+The two BT-LTMPPT2430 units tested advertise the same name. The reader uses
+BlueZ `gatttool` and `stdbuf` with the thermometer radio lock. It subscribes to
+FFE1 notifications and reads registers 0x0101–0x0113 with Modbus function 03.
+It never changes settings or controls LOAD. Heating stays on WattCycle.
+
+At startup, restored readings remain stale until each controller replies.
+Solar total adds output watts and the individual energy counters only when
+all configured controllers have fresh readings within 90 seconds of one
+another. Counters may reset at different times. PV voltage is per input.
+
+S2 uses `litime` and S3 uses `litime_s3` in `/api/status`. Their history
+series are `litime_rows` and `litime_s3_rows` in `/api/history/range`.
+Samples are keyed by Bluetooth address in `sensor_samples`.
+
+## Collection and storage
+
+`server.py` uses one serial collector. It launches `read_controller.py`
 every five minutes; each cycle drains all pending solar and climate readings
 into one SQLite transaction, even when the controller read fails. Live values
 update the cache immediately, but saved climate history can lag the live
