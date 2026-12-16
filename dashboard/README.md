@@ -23,7 +23,14 @@ No-event waits do not delay new events: the producer wakes waiting clients.
 The page shows active faults and recent events. System power/thermal flags are
 sampled every five seconds; critical memory pressure is debounced for a minute.
 History-storage failures and dropped samples are included. Repeated unchanged
-faults are not written again.
+faults are not written again. After a restart a LiTime alarm stays active until
+a fresh reading confirms recovery. The collector skips damaged event records
+and reports a gap while preserving their sequence numbers. Clients should
+send both the generation and cursor when resuming after an outage.
+
+On the cabin Pi, the backup timer logs a verification receipt from the
+standby. Five minutes without a verified copy raises a dashboard alert.
+This check runs only on the active collector with the backup timer installed.
 
 The approved `homeassistant/custom_components/cabana_events` integration opens
 an outbound connection from HA to the Pi. No new Tailscale sharing/grants are

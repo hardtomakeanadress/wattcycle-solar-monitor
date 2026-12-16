@@ -3,6 +3,7 @@ import datetime
 from bisect import bisect_right
 from collections import OrderedDict
 from contextlib import contextmanager
+from functools import partial
 import json
 import hmac
 import logging
@@ -419,23 +420,24 @@ def control_load(enabled):
         SHUTDOWN_LOCK.release()
 
 
-def execute_load(enabled):
+def execute_load(enabled, *, allow_stopping_off=False):
     # Reject overlapping commands rather than queueing a switch for later.
     if not COMMAND_LOCK.acquire(blocking=False):
         raise RuntimeError('Another LOAD command is in progress; no command sent')
     try:
-        return run_load_command(enabled)
+        return run_load_command(enabled, allow_stopping_off=allow_stopping_off)
     finally:
         COMMAND_LOCK.release()
 
 
-def run_load_command(enabled):
+def run_load_command(enabled, *, allow_stopping_off=False):
     # Commands run immediately, or after the current bounded telemetry request.
     # Keep readback and cache publication inside the same lock to preserve order.
     if not SERIAL_LOCK.acquire(timeout=20):
         raise RuntimeError('Controller busy; no command sent')
     try:
-        if STOP.is_set() or (enabled and SHUTDOWN_PENDING):
+        if ((STOP.is_set() and (enabled or not allow_stopping_off))
+                or (enabled and SHUTDOWN_PENDING)):
             raise RuntimeError('Monitoring is shutting down; no command sent')
         try:
             result = subprocess.run([sys.executable, str(READER), '--load', 'on' if enabled else 'off'],
@@ -536,6 +538,44 @@ def heating_health():
     return None
 
 
+def verify_load_for_power_action():
+    """Only a live, read-only controller reply can confirm that LOAD is off."""
+    if not SERIAL_LOCK.acquire(timeout=2):
+        return None
+    try:
+        result = subprocess.run([sys.executable, str(READER)], capture_output=True,
+                                text=True, timeout=8, check=True)
+        reading = json.loads(result.stdout)
+        return reading.get('load_on') if isinstance(reading, dict) else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        logging.exception('Controller read failed before shutdown')
+        return None
+    finally:
+        SERIAL_LOCK.release()
+
+
+def reserve_shutdown():
+    """Called under SHUTDOWN_LOCK to exclude manual commands and new arm requests."""
+    global SHUTDOWN_PENDING
+    heating = HEATING
+    if heating is not None and not heating.operation.acquire(blocking=False):
+        return 409, 'Heating control is busy. Try again.'
+    try:
+        state = heating_status()
+        if any(state.get(flag) for flag in ('armed', 'pending', 'owns_load')):
+            return 409, 'Turn off heating and wait for confirmed OFF before shutting down'
+        load_on = verify_load_for_power_action()
+        if load_on is True:
+            return 409, 'Turn off LOAD before shutting down'
+        if load_on is not False:
+            return 503, 'Could not verify LOAD OFF. Check the controller and try again.'
+        SHUTDOWN_PENDING = True
+        return None
+    finally:
+        if heating is not None:
+            heating.operation.release()
+
+
 def setup_heating():
     global HEATING, HEATING_KEY
     HEATING_KEY = None
@@ -544,7 +584,9 @@ def setup_heating():
     except (OSError, ValueError):
         # Authentication failure must not prevent recovery of a previously ON heater.
         logging.exception('Heating UI control key unavailable')
-    HEATING = Heating(SENSOR, execute_load, heating_health, DB.parent / 'heating-state.json',
+    # Only the heater supervisor may send its final OFF after collectors stop.
+    shutdown_safe_load = partial(execute_load, allow_stopping_off=True)
+    HEATING = Heating(SENSOR, shutdown_safe_load, heating_health, DB.parent / 'heating-state.json',
                       ready=os.environ.get('HEATING_INSTALLATION_READY') == '1')
     HEATING.start()
 
@@ -642,11 +684,10 @@ class Handler(BaseHTTPRequestHandler):
             if SHUTDOWN_PENDING:
                 self.send_error(409, 'Pi shutdown already requested')
                 return
-            h = heating_status()
-            if h.get('armed') or h.get('pending') or h.get('owns_load'):
-                self.send_error(409, 'Turn off heating and wait for confirmed OFF before shutting down')
+            refusal = reserve_shutdown()
+            if refusal:
+                self.send_error(*refusal)
                 return
-            SHUTDOWN_PENDING = True
             try:
                 # logind keeps this timer even if the HTTP client disconnects.
                 subprocess.run(['/usr/bin/busctl', '--system', '--allow-interactive-authorization=no',

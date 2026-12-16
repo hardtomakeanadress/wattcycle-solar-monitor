@@ -120,6 +120,10 @@ async function runFrontendTests() {
   fixture.history.dropped_solar_samples = 0; fixture.history.dropped_sensor_samples = 0;
   await refresh();
   assert($('history-storage-warning').classList.contains('hidden'), 'Healthy storage shows a warning');
+  fixture.history.dropped_shunt_samples = 3;
+  await refresh();
+  assert(!$('history-storage-warning').classList.contains('hidden') &&
+    $('history-storage-warning').textContent.includes('SmartShunt readings lost since startup · 3'), 'SmartShunt-only loss hidden');
   delete fixture.history;
 
   await refresh();

@@ -747,7 +747,7 @@ async function shutdownPi() {
   $('shutdown-button').disabled = true;
   put('shutdown-message', 'Requesting shutdown…');
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10000);
+  const timer = setTimeout(() => controller.abort(), 60000);
   try {
     const response = await fetch('/api/shutdown', {method:'POST', cache:'no-store', signal:controller.signal,
       headers:{'Content-Type':'application/json'},
@@ -755,7 +755,7 @@ async function shutdownPi() {
     if (!response.ok) {
       shutdownBusy = false;
       throw new Error(response.status === 403 ? 'Shutdown request rejected. Refresh the page.' : response.status === 409
-        ? 'Shutdown already requested, or heating must be turned off first.' : 'Shutdown rejected or unconfirmed. Check the Pi.');
+        ? 'Check that heating and LOAD are off and no shutdown is pending.' : 'Shutdown unconfirmed. Check LOAD and the Pi.');
     }
     put('shutdown-message', 'Shutdown scheduled in 10 seconds. The website will go offline.');
   } catch (error) {
@@ -1035,15 +1035,17 @@ async function setHeating(armed) {
 function historyStorageStatus() {
   const h = status?.history;
   const solarLost = h?.dropped_solar_samples || 0, climateLost = h?.dropped_sensor_samples || 0;
-  const show = !!h && (!!h.error || solarLost + climateLost > 0);
+  const shuntLost = h?.dropped_shunt_samples || 0;
+  const show = !!h && (!!h.error || solarLost + climateLost + shuntLost > 0);
   $('history-storage-warning').classList.toggle('hidden', !show);
   if (!show) return;
   const waiting = `${h.pending_solar_samples || 0} solar / ${h.pending_sensor_samples || 0} climate readings waiting`;
   const age = h.oldest_pending_age_seconds == null ? '' : `; oldest waiting ${systemUptime(h.oldest_pending_age_seconds + elapsed())}`;
   const limits = h.pending_limits ? ` Buffer holds up to ${h.pending_limits.solar} solar / ${h.pending_limits.sensor} climate readings.` : '';
   const lost = solarLost + climateLost ? ` ${solarLost} solar / ${climateLost} climate readings were not recorded because the buffer filled, since this service started.` : '';
+  const shuntLoss = shuntLost ? ' SmartShunt readings lost since startup · '+shuntLost+'.' : '';
   put('history-storage-warning', (!connected ? 'Last known storage status. ' : '') +
-    (h.error ? `History storage unavailable: ${waiting}${age}. Retrying automatically.` : 'History storage recovered.') + limits + lost);
+    (h.error ? `History storage unavailable: ${waiting}${age}. Retrying automatically.` : 'History storage recovered.') + limits + lost + shuntLoss);
 }
 
 function sensorFreshness(sensor, prefix) {

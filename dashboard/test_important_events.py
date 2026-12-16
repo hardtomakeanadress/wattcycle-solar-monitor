@@ -1,10 +1,12 @@
+import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
-from important_events import ImportantEvents, problems
+from unittest.mock import Mock, patch
+from important_events import ImportantEvents, backup_problem, monitor, problems
 
 class EventsTest(unittest.TestCase):
     def setUp(self):
@@ -61,3 +63,99 @@ class EventsTest(unittest.TestCase):
         self.assertNotIn('pi_memory_low',self.events.active)
         with patch('important_events.time.monotonic',return_value=161):self.events.update(values,{'pi_memory_low':60})
         self.assertIn('pi_memory_low',self.events.active)
+
+    def test_bad_row_cannot_reuse_ids_or_replace_valid_history(self):
+        for code in ('first','second','third'):
+            self.events.emit(code,code)
+        with self.events.connect() as db:
+            db.execute("UPDATE events SET data='truncated' WHERE seq=3")
+        restored = ImportantEvents(self.path)
+        self.assertEqual(restored.emit('next','after restart')['seq'],4)
+        after = ImportantEvents(self.path).response(after=1)
+        self.assertTrue(after['storage_error'])
+        self.assertTrue(after['gap'])
+        self.assertEqual([e['code'] for e in after['events']],['second','next'])
+        with self.events.connect() as db:
+            self.assertEqual(db.execute('SELECT data FROM events WHERE seq=3').fetchone()[0],'truncated')
+        self.assertEqual(restored.events[0]['message'],'first')
+
+    def test_bad_metadata_cannot_be_overwritten(self):
+        self.events.emit('first','first')
+        with self.events.connect() as db:
+            db.execute("UPDATE metadata SET data='[]'")
+        with self.assertLogs(level='ERROR'):
+            restored = ImportantEvents(self.path)
+        restored.emit('next','next')
+        self.assertTrue(restored.storage_error)
+        with self.events.connect() as db:
+            self.assertEqual(db.execute('SELECT data FROM metadata').fetchone()[0],'[]')
+            self.assertEqual(db.execute('SELECT count(*) FROM events').fetchone()[0],1)
+
+    def test_outage_restart_does_not_hide_reused_sequence(self):
+        self.events.emit('first','saved')
+        with patch.object(self.events,'connect',side_effect=OSError('full')):
+            transient = self.events.emit('second','volatile')
+            cursor = self.events.response(after=1)
+        restored = ImportantEvents(self.path)
+        new = restored.emit('third','new event')
+        replay = restored.response(after=cursor['cursor'],generation=cursor['generation'])
+        self.assertEqual(new['seq'],transient['seq'])
+        self.assertNotEqual(new['generation'],transient['generation'])
+        self.assertTrue(replay['reset'] and replay['gap'])
+        self.assertIn(new,replay['events'])
+
+    def test_retry_keeps_in_memory_event_identity(self):
+        with patch.object(self.events,'connect',side_effect=OSError('full')):
+            first = self.events.emit('first','first').copy()
+        self.events.emit('second','second')
+        restored = ImportantEvents(self.path)
+        self.assertEqual(restored.events[0],first)
+        reply = restored.response(after=first['seq'],generation=first['generation'])
+        self.assertFalse(reply['reset'] or reply['gap'])
+        self.assertEqual([e['code'] for e in reply['events']],['second'])
+
+    def test_litime_stays_missing_until_real_read(self):
+        for key in ('litime','litime_s3'):
+            self.events.emit(key+'_missing','Data unavailable')
+        events = ImportantEvents(self.path)
+        state = {k:dict(stale=True,last_attempt=None,reading=None) for k in ('litime','litime_s3')}
+        def cycle():
+            stop, system = Mock(),Mock()
+            stop.is_set.side_effect = [False,True]
+            system.snapshot.return_value = {}
+            with patch('important_events.backup_problem',return_value=None), patch.object(Path,'exists',return_value=False):
+                monitor(events,lambda:state,system,stop)
+        cycle()
+        self.assertEqual(events.sequence,2)
+        state['litime'].update(stale=False,last_attempt=1,reading={'fault_bits':0})
+        state['litime_s3'].update(error='timeout',last_attempt=1)
+        cycle()
+        self.assertEqual(list(events.active),['litime_s3_missing'])
+        state['litime_s3'].update(stale=False,last_attempt=2,error=None,reading={'fault_bits':0})
+        cycle()
+        cycle()
+        self.assertEqual(events.sequence,4)
+        self.assertEqual(events.active,{})
+
+    def test_only_verified_recent_primary_backup_clears_warning(self):
+        with patch.object(Path,'is_file',return_value=False), patch('important_events.subprocess.run') as run:
+            self.assertIsNone(backup_problem())
+            run.assert_not_called()
+        with patch.object(Path,'is_file',return_value=True), patch.object(Path,'stat') as stat, \
+             patch('important_events.time.time',return_value=2000), patch('important_events.subprocess.run') as run:
+            stat.return_value.st_mtime=1950
+            self.assertIsNone(backup_problem())
+            run.assert_not_called()
+            stat.return_value.st_mtime=1500
+            run.return_value=subprocess.CompletedProcess([],1,'','')
+            self.assertIn('overdue',backup_problem())
+            run.return_value=subprocess.CompletedProcess([],0,'Verified backup 1699','')
+            self.assertIn('overdue',backup_problem())
+            run.return_value=subprocess.CompletedProcess([],0,'Verified backup 1950','')
+            self.assertIsNone(backup_problem())
+            run.side_effect = subprocess.TimeoutExpired('journalctl',3)
+            self.assertIn('Cannot verify',backup_problem())
+
+    def test_shunt_only_loss_is_visible(self):
+        lost = problems({'history':{'dropped_shunt_samples':2}}, {})
+        self.assertEqual(lost,{'shunt_history_dropped':'SmartShunt history lost 2 readings'})

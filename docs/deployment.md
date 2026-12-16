@@ -66,7 +66,8 @@ heater ownership triggers an OFF recovery attempt and a latched alarm. Keep
 Select **Shut down Pi** in the page footer. No key or confirmation is
 required: anyone who can reach the dashboard can shut down the Pi. A same-origin
 browser `POST /api/shutdown` schedules an orderly OS shutdown after ten seconds.
-Heating must first be disabled with no pending operation or owned LOAD.
+Disable heating and turn off LOAD first. The server checks the controller
+over RS485 and refuses shutdown if LOAD is on or the check fails.
 The website goes offline; starting the Pi again requires local power control.
 The normal service stop flushes pending history.
 

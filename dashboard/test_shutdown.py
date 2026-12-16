@@ -3,6 +3,8 @@ import io
 import json
 import subprocess
 import threading
+import tempfile
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import unittest
 from unittest.mock import Mock, patch
@@ -17,6 +19,7 @@ class ShutdownTest(unittest.TestCase):
             p = patch.object(server, name, value)
             p.start()
             self.addCleanup(p.stop)
+        self.preflight = patch.object(server, 'verify_load_for_power_action', return_value=False).start()
         self.command = patch.object(server.subprocess, 'run').start()
         self.addCleanup(patch.stopall)
 
@@ -119,7 +122,15 @@ class ShutdownTest(unittest.TestCase):
             self.assertFalse(server.control_load(False)['load_on'])
             load.assert_called_once_with(False)
 
+    def test_shutdown_checks_fresh_load_and_rejects_unconfirmed(self):
+        for state, code in ((True,409), (None,503), (0,503)):
+            self.preflight.return_value = state
+            self.assertEqual(self.post().send_error.call_args.args[0], code)
+            self.assertFalse(server.SHUTDOWN_PENDING)
+        self.command.assert_not_called()
+
     def test_schedule_waits_for_inflight_manual_command(self):
+        self.preflight.return_value = True
         entered, release = threading.Event(), threading.Event()
         def command(enabled):
             entered.set()
@@ -132,4 +143,40 @@ class ShutdownTest(unittest.TestCase):
             self.command.assert_not_called()
             release.set()
             self.assertTrue(manual.result(2)['load_on'])
-            shutdown.result(2).send_response.assert_called_once_with(202)
+            self.assertEqual(shutdown.result(2).send_error.call_args.args[0], 409)
+            self.command.assert_not_called()
+
+
+class LoadPreflightTest(unittest.TestCase):
+    def test_real_reader_arguments_and_strict_off(self):
+        with patch.object(server.subprocess, 'run') as command:
+            for body, expected in [('{"load_on":false}',False),('{"load_on":true}',True),('{}',None),('null',None)]:
+                command.return_value.stdout = body
+                self.assertIs(server.verify_load_for_power_action(), expected)
+                self.assertEqual(command.call_args.args[0], [server.sys.executable, str(server.READER)])
+            command.side_effect = subprocess.TimeoutExpired('reader', 8)
+            with self.assertLogs(level='ERROR'):
+                self.assertIsNone(server.verify_load_for_power_action())
+
+    def test_heater_stop_can_verify_off_but_cannot_turn_on(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(server,'DB',Path(d)/'db'), \
+             patch.object(server,'STOP',threading.Event()), patch.object(server,'SHUTDOWN_PENDING',True), \
+             patch.object(server,'STATE',{}), patch.object(server,'HEATING',None), \
+             patch.object(server,'HEATING_KEY',None), patch.object(server,'SENSOR',Mock()), \
+             patch.object(server.Heating,'start'), patch.object(server,'queue_reading'), \
+             patch.object(server.subprocess,'run') as command:
+            server.setup_heating()
+            heater = server.HEATING
+            heater.owned = heater.armed = heater.output = True
+            server.STOP.set()
+            heater.stop.set()
+            command.return_value.stdout = '{"load_on":false,"fault_bits":0}'
+            heater.run()
+            self.assertIs(heater.output, False)
+            self.assertFalse(heater.owned)
+            self.assertEqual(command.call_args.args[0][-2:], ['--load','off'])
+            with self.assertRaises(RuntimeError):
+                heater.command(True)
+            with self.assertRaises(RuntimeError):
+                server.execute_load(False)
+            command.assert_called_once()
